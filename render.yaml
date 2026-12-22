@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ai-order-calling-agent
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: NODE_ENV
+        value: production
+      - key: API_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false

@@ -1,0 +1,1 @@
+{"name":"ai-order-calling-agent","version":"1.0.0","private":true,"description":"AI/IVR order-confirmation calling agent for Bangladesh e-commerce","main":"server.js","scripts":{"start":"node server.js","test":"node --test"},"engines":{"node":">=18"}}
