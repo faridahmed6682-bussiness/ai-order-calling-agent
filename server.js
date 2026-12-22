@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { createStore, normalizePhone, validPhone, callScript, applyResult, verifySignature, safeEqual } = require('./lib/core');
-const { makeAdapters, callProvider, mapTalkifyResult, parseExternalId } = require('./lib/adapters');
+const { makeAdapters, callProvider, assertCallReady, infobipConfigured, infobipSecret, infobipToken, mapTalkifyResult, parseExternalId, infobipReports, mapInfobipResult } = require('./lib/adapters');
 
 const env = process.env;
 const store = createStore(env.DATA_FILE || path.join(__dirname, 'data', 'orders.json'));
@@ -44,6 +44,12 @@ async function runEffects(order, effects) {
 }
 
 async function startCall(order) {
+  try { assertCallReady(env); } catch (err) {
+    // Misconfiguration must not burn a call attempt without dialling.
+    order.status = 'no_response';
+    order.effectErrors = [...(order.effectErrors || []), `call: ${err.message}`].slice(-5);
+    store.save(); return order;
+  }
   order.status = 'calling'; order.attempts = (order.attempts || 0) + 1;
   order.lastCallAt = new Date().toISOString(); store.save();
   try {
@@ -100,7 +106,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/health') {
       const provider = callProvider(env);
-      return send(res, 200, { ok: true, mockCall: provider === 'mock', callProvider: provider, talkifyWebhook: !!env.TALKIFY_WEBHOOK_SECRET });
+      return send(res, 200, { ok: true, mockCall: provider === 'mock', callProvider: provider, talkifyWebhook: !!env.TALKIFY_WEBHOOK_SECRET, infobipWebhook: !!infobipSecret(env), infobipConfigured: infobipConfigured(env) });
     }
 
     if (req.method === 'POST' && url.pathname === '/webhook/talkify') {
@@ -126,6 +132,43 @@ const server = http.createServer(async (req, res) => {
       store.data.processedEvents.push(eventId); store.save();
       if (changed) await runEffects(order, effects);
       return send(res, 200, { ok: true, status: order.status });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/webhook/infobip') {
+      // Infobip delivery reports are unsigned and notifyUrl is URL-only,
+      // so each call carries a per-attempt HMAC token (never the secret).
+      // No/weak/reused secret => refuse (503) rather than accept reports
+      // that could fake a confirm/Purchase. Live regardless of
+      // CALL_PROVIDER so rollback never orphans in-flight confirms.
+      if (!infobipSecret(env)) return send(res, 503, { error: 'webhook_secret_not_configured' });
+      const token = url.searchParams.get('token') || req.headers['x-infobip-token'];
+      const reports = infobipReports(body);
+      const summary = { ok: true, processed: 0, ignored: 0, duplicate: 0, stale: 0, unknown: 0, unauthorized: 0, truncated: Math.max(0, reports.length - 100) };
+      for (const report of reports.slice(0, 100)) {
+        const parsed = parseExternalId(report.callbackData);
+        if (!parsed || !safeEqual(token, infobipToken(env, parsed.orderId, parsed.attempt))) {
+          summary.unauthorized++; continue;
+        }
+        const result = mapInfobipResult(report);
+        if (!result) { summary.ignored++; continue; } // intermediate: idempotency NOT consumed
+        const order = store.data.orders.find(o => String(o.id) === parsed.orderId);
+        if (!order) { summary.unknown++; continue; }
+        // Attempt + state binding: a stale/late report must not flip an
+        // order that already left 'calling' for this attempt.
+        if (parsed.attempt !== (order.attempts || 0) || order.status !== 'calling') { summary.stale++; continue; }
+        if (report.to && report.to !== String(order.phone).replace(/\D/g, '')) { summary.unauthorized++; continue; }
+        if (report.messageId && order.providerCallId && order.providerCallId !== 'mock' &&
+            String(report.messageId) !== String(order.providerCallId)) { summary.unauthorized++; continue; }
+        const eventId = `infobip:${report.messageId || report.callbackData}:${report.statusName}:${report.dtmf}`;
+        if (store.data.processedEvents.includes(eventId)) { summary.duplicate++; continue; }
+        const { changed, effects } = applyResult(order, result);
+        store.data.processedEvents.push(eventId); store.save();
+        summary.processed++;
+        if (changed) await runEffects(order, effects);
+      }
+      const nothingAccepted = !summary.processed && !summary.ignored && !summary.duplicate && !summary.stale && !summary.unknown;
+      if (summary.unauthorized && nothingAccepted) return send(res, 401, { error: 'bad_token' });
+      return send(res, 200, summary);
     }
 
     if (req.method === 'POST' && url.pathname === '/webhook/call-result') {

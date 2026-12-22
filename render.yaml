@@ -18,5 +18,17 @@ services:
         sync: false
       - key: TALKIFY_WEBHOOK_SECRET
         sync: false
+      - key: CALL_PROVIDER
+        sync: false
+      - key: INFOBIP_API_KEY
+        sync: false
+      - key: INFOBIP_BASE_URL
+        sync: false
+      - key: INFOBIP_FROM_NUMBER
+        sync: false
+      - key: INFOBIP_WEBHOOK_SECRET
+        sync: false
+      - key: PUBLIC_URL
+        value: https://ai-order-calling-agent.onrender.com
       - key: SHOP_NAME
         value: Munsi Store
