@@ -12,9 +12,14 @@ const adapters = makeAdapters(env);
 const MAX_ATTEMPTS = Number(env.MAX_CALL_ATTEMPTS || 3);
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
-function send(res, code, body, type = 'application/json') {
+function send(res, code, body, type = 'application/json', extraHeaders = {}) {
   const b = type === 'application/json' ? JSON.stringify(body) : body;
-  res.writeHead(code, { 'content-type': type + '; charset=utf-8', 'x-content-type-options': 'nosniff' });
+  const headers = { 'content-type': type + '; charset=utf-8', 'x-content-type-options': 'nosniff', ...extraHeaders };
+  if (type === 'text/html') { // dashboard/login carry PII and the key flow
+    headers['cache-control'] = 'no-store';
+    headers['referrer-policy'] = 'no-referrer';
+  }
+  res.writeHead(code, headers);
   res.end(b);
 }
 function readBody(req) {
@@ -25,9 +30,34 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
-function authed(req, url) {
+function authed(req, url, allowQueryKey = false) {
   if (!env.API_KEY) return env.NODE_ENV !== 'production'; // fail-closed in production
-  return safeEqual(req.headers['x-api-key'], env.API_KEY) || (url && safeEqual(url.searchParams.get('key'), env.API_KEY));
+  if (safeEqual(req.headers['x-api-key'], env.API_KEY)) return true;
+  // Query-string key only for the dashboard login navigation (GET /),
+  // never for /api/ — URLs end up in logs/history.
+  return allowQueryKey && !!url && safeEqual(url.searchParams.get('key'), env.API_KEY);
+}
+// After a correct ?key= login the dashboard strips the key from the URL,
+// so a plain reload (GET /, no header possible) needs another credential:
+// an HttpOnly cookie holding an HMAC of the API key (never the key itself),
+// accepted ONLY for GET / — /api/ stays header-only, so no CSRF surface.
+function dashCookieValue(expiresAt) {
+  if (!env.API_KEY) return '';
+  const mac = crypto.createHmac('sha256', env.WEBHOOK_SECRET || env.API_KEY)
+    .update('dashboard:' + expiresAt + ':' + env.API_KEY).digest('hex');
+  return expiresAt + '.' + mac;
+}
+function dashCookieAuthed(req) {
+  if (!env.API_KEY) return false;
+  const m = String(req.headers.cookie || '').match(/(?:^|;\s*)dash=(\d+)\.([a-f0-9]+)/);
+  if (!m) return false;
+  const expiresAt = Number(m[1]);
+  if (!Number.isFinite(expiresAt) || expiresAt < Date.now()) return false;
+  return safeEqual(m[1] + '.' + m[2], dashCookieValue(expiresAt));
+}
+function dashCookieHeader(req) {
+  const secure = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ? '; Secure' : '';
+  return `dash=${dashCookieValue(Date.now() + 30 * 24 * 3600 * 1000)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 24 * 3600}${secure}`;
 }
 if (env.NODE_ENV === 'production' && (!env.API_KEY || !env.WEBHOOK_SECRET || env.API_KEY === 'change-me' || env.WEBHOOK_SECRET === 'change-me')) {
   console.error('FATAL: set strong API_KEY and WEBHOOK_SECRET in production'); process.exit(1);
@@ -70,9 +100,9 @@ function dashboard() {
     <a href="tel:${esc(o.phone)}">${esc(o.phone)}</a> · ${esc(o.product || '')} · কল চেষ্টা ${o.attempts || 0}/${MAX_ATTEMPTS}
     ${(o.effectErrors || []).length ? `<div style="color:#b00020">⚠ ${esc(o.effectErrors[o.effectErrors.length - 1])}</div>` : ''}
     <div class="row">
-      <button onclick="act('${esc(o.id)}','confirm')">✓ নিশ্চিত Confirm</button>
-      <button onclick="act('${esc(o.id)}','cancel')">✕ বাতিল Cancel</button>
-      <button onclick="act('${esc(o.id)}','retry')">↻ আবার কল Retry</button>
+      <button onclick="act('${esc(o.id)}','confirm',this)">✓ নিশ্চিত Confirm</button>
+      <button onclick="act('${esc(o.id)}','cancel',this)">✕ বাতিল Cancel</button>
+      <button onclick="act('${esc(o.id)}','retry',this)">↻ আবার কল Retry</button>
     </div></div>`).join('') || '<p>কোনো অর্ডার নেই।</p>';
   return `<!doctype html><html lang="bn"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI Order Calling Agent</title><style>
@@ -85,12 +115,107 @@ button{min-height:44px;border:0;border-radius:8px;padding:8px 10px;margin:4px 4p
 <p>অপেক্ষমাণ ${counts.pending || 0} · কল চলছে ${counts.calling || 0} · নিশ্চিত ${counts.confirmed || 0} · বাতিল ${counts.cancelled || 0} · সাড়া নেই ${counts.no_response || 0}</p>
 <div class="card"><b>নতুন অর্ডার (manual test)</b>
 <input id="n" placeholder="নাম"><input id="p" placeholder="01XXXXXXXXX"><input id="pr" placeholder="পণ্য"><input id="t" placeholder="মোট টাকা" type="number">
-<button onclick="create()">অর্ডার + অটো কল</button></div>${rows}
+<button id="createBtn" onclick="create()">অর্ডার + অটো কল</button></div>${rows}
 <script>
-const key=localStorage.getItem('apiKey')||'';
-async function req(u,m,b){const r=await fetch(u,{method:m,headers:{'content-type':'application/json','x-api-key':key},body:b?JSON.stringify(b):undefined});if(r.status===401){const k=prompt('API key');if(k){localStorage.setItem('apiKey',k);location.reload();}}return r;}
-async function act(id,a){await req('/api/orders/'+encodeURIComponent(id)+'/'+a,'POST',{});location.reload();}
-async function create(){await req('/api/orders','POST',{customerName:n.value,phone:p.value,product:pr.value,total:Number(t.value)});location.reload();}
+// Login redirects here as /?key=API_KEY. Take the key from the URL,
+// persist it for API calls, then strip it from the address bar so it
+// does not linger in history/screenshots.
+let key='';
+try{
+  const q=new URLSearchParams(location.search).get('key');
+  if(q&&q.trim()){
+    key=q.trim();
+    try{localStorage.setItem('apiKey',key);}catch(e){}
+    // Strip even if storage failed (private mode): key must not stay
+    // in the address bar/history.
+    try{history.replaceState(null,'',location.pathname);}catch(e){}
+  }
+}catch(e){}
+if(!key){try{key=localStorage.getItem('apiKey')||'';}catch(e){}}
+async function req(u,m,b,retried,quiet409,netMsg){
+  let r;
+  try{
+    r=await fetch(u,{method:m,headers:{'content-type':'application/json','x-api-key':key},body:b?JSON.stringify(b):undefined});
+  }catch(e){
+    alert(netMsg||'Network সমস্যা — অর্ডার তৈরি হয়ে থাকতেও পারে। আবার চাপার আগে তালিকায় দেখুন; একই ফর্ম আবার চাপলে duplicate হবে না।');
+    return null;
+  }
+  if(r.status===401&&!retried){
+    // Safe to retry the same request once: a 401 was rejected before
+    // any order/call was created, so this cannot duplicate anything.
+    const k=prompt('API key ভুল বা নেই। সঠিক API key দিন:');
+    if(k&&k.trim()){
+      key=k.trim();
+      try{localStorage.setItem('apiKey',key);}catch(e){}
+      return req(u,m,b,true,quiet409,netMsg);
+    }
+    alert('API key ছাড়া হবে না। সঠিক key দিয়ে আবার বাটনে চাপুন — ফর্মের লেখা মুছবে না।');
+    return r;
+  }
+  if(r.status===401&&retried){
+    // Prompted key was also wrong: drop it so it is not reused silently.
+    key='';try{localStorage.removeItem('apiKey');}catch(e){}
+  }
+  if(!r.ok&&!(quiet409&&r.status===409)){
+    let msg='';
+    try{const j=await r.json();msg=j.error||'';}catch(e){}
+    alert('হয়নি ('+r.status+(msg?' '+msg:'')+')। ফর্মের লেখা আছে — ঠিক করে আবার চাপুন।');
+  }
+  return r;
+}
+async function act(id,a,btn){
+  if(btn)btn.disabled=true;
+  const r=await req('/api/orders/'+encodeURIComponent(id)+'/'+a,'POST',{},false,false,
+    'Network সমস্যা — কাজটা হয়ে থাকতেও পারে। পেজ refresh করে অবস্থা দেখুন, তারপর দরকার হলে আবার চাপুন।');
+  if(r&&r.ok){location.reload();return;}
+  if(btn)btn.disabled=false;
+}
+// One idempotency id per form attempt: kept across 401/network retries
+// so the server 409s a duplicate instead of placing a second call.
+let pendingId=null,pendingFp=null,pendingAmbiguous=false;
+async function create(){
+  const btn=document.getElementById('createBtn');
+  const phone=document.getElementById('p').value.trim();
+  if(!phone){alert('ফোন নম্বর দিন (01XXXXXXXXX)।');return;}
+  const payload={
+    customerName:document.getElementById('n').value.trim(),
+    phone:phone,
+    product:document.getElementById('pr').value.trim(),
+    total:Number(document.getElementById('t').value)||0
+  };
+  const fp=JSON.stringify(payload);
+  if(pendingId&&fp!==pendingFp&&pendingAmbiguous){
+    // Previous attempt may already have created an order with the old
+    // details; silently reusing its id would swallow this edited order.
+    if(!confirm('আগের চেষ্টায় অর্ডার তৈরি হয়ে থাকতে পারে, আর ফর্ম বদলেছেন। বদলানো তথ্য দিয়ে নতুন অর্ডার পাঠাবেন?'))return;
+    pendingId=null;pendingAmbiguous=false;
+  }
+  if(!pendingId)pendingId='web-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+  pendingFp=fp;
+  btn.disabled=true;
+  let done=false;
+  try{
+    const r=await req('/api/orders','POST',{id:pendingId,...payload},false,true);
+    if(!r||r.status>=500)pendingAmbiguous=true;
+    if(r&&(r.ok||r.status===409)){
+      done=true;pendingId=null;pendingFp=null;pendingAmbiguous=false;
+      if(r.status===409){
+        alert('এই অর্ডার আগেই তৈরি হয়েছে — duplicate কল যাবে না। তালিকা দেখুন।');
+      }else{
+        let note='অর্ডার তৈরি হয়েছে — কল যাচ্ছে। ফোনে ১=confirm, ২=cancel।';
+        try{
+          const j=await r.json();
+          const o=j.order||{};
+          const errs=o.effectErrors||[];
+          if(o.status==='no_response'||errs.length)
+            note='অর্ডার তৈরি হয়েছে, কিন্তু কল যায়নি ('+(errs[errs.length-1]||o.status)+')। তালিকায় error দেখুন।';
+        }catch(e){}
+        alert(note);
+      }
+      location.reload();
+    }
+  }finally{if(!done)btn.disabled=false;}
+}
 </script></html>`;
 }
 
@@ -101,8 +226,11 @@ const server = http.createServer(async (req, res) => {
     const body = raw.length ? JSON.parse(raw.toString() || '{}') : {};
 
     if (req.method === 'GET' && url.pathname === '/') {
-      if (!authed(req, url)) return send(res, 401, '<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><p>API key দিন:</p><input id=k type=password><button onclick="location=\'/?key=\'+encodeURIComponent(k.value)">Login</button>', 'text/html');
-      return send(res, 200, dashboard(), 'text/html');
+      if (!authed(req, url, true) && !dashCookieAuthed(req)) return send(res, 401, '<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><p>API key দিন:</p><input id=k type=password onkeydown="if(event.key===\'Enter\')document.getElementById(\'b\').click()"><button id=b onclick="location=\'/?key=\'+encodeURIComponent(k.value.trim())">Login</button>', 'text/html');
+      // Refresh the dashboard cookie so reloads after the key is
+      // stripped from the URL stay logged in.
+      const headers = env.API_KEY ? { 'set-cookie': dashCookieHeader(req) } : {};
+      return send(res, 200, dashboard(), 'text/html', headers);
     }
     if (req.method === 'GET' && url.pathname === '/health') {
       const provider = callProvider(env);
@@ -234,4 +362,4 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) { for (const o of store.data.orders) if (o.status === 'confirmed' && (!o.whatsappSent || !o.purchaseSent)) { const fx=[]; if(!o.whatsappSent)fx.push('whatsapp'); if(!o.purchaseSent)fx.push('purchase'); runEffects(o, fx); } server.listen(Number(env.PORT || 3000), () => console.log(`listening on ${env.PORT || 3000}`)); }
-module.exports = { server, store };
+module.exports = { server, store, dashboard };
