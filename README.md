@@ -17,7 +17,7 @@ Provider ছাড়া অ্যাপ **mock mode**-এ চলবে: কল/
 
 ## চালানো
 ```bash
-npm test          # 8 tests
+npm test          # 13 tests
 npm start         # http://localhost:3000  (dashboard)
 ```
 Env: `.env.example` দেখুন। Production-এ অবশ্যই `API_KEY` + `WEBHOOK_SECRET` সেট করুন।
@@ -32,11 +32,27 @@ Env: `.env.example` দেখুন। Production-এ অবশ্যই `API_KE
 | `GET /` | Bengali dashboard (phone-friendly) |
 | `GET /health` | health + mock mode কিনা |
 
-## Provider যোগ করা
-`CALL_PROVIDER_URL` + `CALL_PROVIDER_KEY` সেট করলেই অ্যাপ ওই URL-এ POST করবে:
-`{to, orderId, script, confirmDigit:"1", cancelDigit:"2", webhookUrl}`।
-Provider-কে ফলাফল `POST /webhook/call-result`-এ পাঠাতে হবে।
+## Production: Talkify কল চালু করা
+1. Talkify portal-এ plan (Interactive Calls আছে এমন) + call credit যাচাই করুন।
+2. Render → service → **Environment**-এ `TALKIFY_API_KEY` বসান (key কখনো chat/git-এ নয়;
+   chat-এ paste হয়ে থাকলে portal থেকে **Roll/rotate** করে নতুন key বসান)।
+3. Talkify portal-এ webhook endpoint যোগ করুন:
+   `https://ai-order-calling-agent.onrender.com/webhook/talkify`
+   ওই webhook secret Render-এ `TALKIFY_WEBHOOK_SECRET` নামে বসান।
+   এটা না বসালে webhook 503 দেবে — কল গেলেও ১/২-এর result order-এ আসবে না।
+4. `GET /health`-এ `"callProvider":"talkify","mockCall":false` দেখলে production mode।
+   তারপর নিজের নম্বরে test order দিয়ে ১/২ চেপে যাচাই করুন — test call ছাড়া proven নয়।
+
+অ্যাপ Talkify-তে `POST /api/v1/outbound/call` (`X-API-Key`) পাঠায়:
+`{phone:"8801…", template, variables, dtmfOptions:{"1":"Confirm","2":"Cancel"}, externalId:"<orderId>:attempt<N>"}`।
+Retry-তে নতুন attempt externalId যায়, তাই আবার dial হয়।
+Base address বদলাতে হলে `TALKIFY_API_BASE_URL` env বসান (default `https://app.talkify.com.bd`)।
+
+Generic provider fallback: Talkify key না থাকলে `CALL_PROVIDER_URL` + `CALL_PROVIDER_KEY`-এ
+POST যাবে `{to, orderId, script, confirmDigit:"1", cancelDigit:"2", webhookUrl}`,
+ফলাফল `POST /webhook/call-result`-এ।
 WhatsApp: `WHATSAPP_API_URL/KEY` (official template/BSP)। Meta: `META_PIXEL_ID` + `META_CAPI_TOKEN`।
+এগুলো না থাকলে confirm হলেও WhatsApp/Purchase শুধু log হবে।
 
 ## Deploy
 Render free: `render.yaml` আছে — repo connect করলেই deploy। ⚠️ Free tier-এ disk ephemeral,

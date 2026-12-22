@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { createStore, normalizePhone, validPhone, callScript, applyResult, verifySignature, safeEqual } = require('./lib/core');
-const { makeAdapters } = require('./lib/adapters');
+const { makeAdapters, callProvider, mapTalkifyResult, parseExternalId } = require('./lib/adapters');
 
 const env = process.env;
 const store = createStore(env.DATA_FILE || path.join(__dirname, 'data', 'orders.json'));
@@ -38,7 +38,7 @@ async function runEffects(order, effects) {
     try {
       if (e === 'whatsapp') { await adapters.sendWhatsApp(order); order.whatsappSent = true; }
       if (e === 'purchase') { await adapters.sendPurchase(order); order.purchaseSent = true; }
-    } catch (err) { order.effectErrors = [...(order.effectErrors || []), `${e}: ${err.message}`]; }
+    } catch (err) { order.effectErrors = [...(order.effectErrors || []), `${e}: ${err.message}`].slice(-5); }
   }
   store.save();
 }
@@ -50,7 +50,7 @@ async function startCall(order) {
     const r = await adapters.placeCall(order, callScript(order, env.SHOP_NAME));
     order.providerCallId = r.id || r.callId || (r.mock ? 'mock' : null);
   } catch (err) {
-    order.status = 'no_response'; order.effectErrors = [...(order.effectErrors || []), `call: ${err.message}`];
+    order.status = 'no_response'; order.effectErrors = [...(order.effectErrors || []), `call: ${err.message}`].slice(-5);
   }
   store.save();
   return order;
@@ -62,6 +62,7 @@ function dashboard() {
   const rows = [...store.data.orders].reverse().map(o => `<div class="card">
     <b>#${esc(o.id)}</b> ${esc(o.customerName)} · ৳${esc(o.total)} · <span class="pill ${esc(o.status)}">${esc(o.status)}</span><br>
     <a href="tel:${esc(o.phone)}">${esc(o.phone)}</a> · ${esc(o.product || '')} · কল চেষ্টা ${o.attempts || 0}/${MAX_ATTEMPTS}
+    ${(o.effectErrors || []).length ? `<div style="color:#b00020">⚠ ${esc(o.effectErrors[o.effectErrors.length - 1])}</div>` : ''}
     <div class="row">
       <button onclick="act('${esc(o.id)}','confirm')">✓ নিশ্চিত Confirm</button>
       <button onclick="act('${esc(o.id)}','cancel')">✕ বাতিল Cancel</button>
@@ -97,7 +98,35 @@ const server = http.createServer(async (req, res) => {
       if (!authed(req, url)) return send(res, 401, '<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><p>API key দিন:</p><input id=k type=password><button onclick="location=\'/?key=\'+encodeURIComponent(k.value)">Login</button>', 'text/html');
       return send(res, 200, dashboard(), 'text/html');
     }
-    if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, mockCall: !env.CALL_PROVIDER_URL });
+    if (req.method === 'GET' && url.pathname === '/health') {
+      const provider = callProvider(env);
+      return send(res, 200, { ok: true, mockCall: provider === 'mock', callProvider: provider, talkifyWebhook: !!env.TALKIFY_WEBHOOK_SECRET });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/webhook/talkify') {
+      // Talkify signs the raw body: X-Talkify-Signature = HMAC-SHA256 hex.
+      // No secret => refuse (503) rather than accept unsigned results
+      // that could fake a confirm/Purchase. No fallback to other secrets.
+      if (!env.TALKIFY_WEBHOOK_SECRET) return send(res, 503, { error: 'webhook_secret_not_configured' });
+      const sig = req.headers['x-talkify-signature'];
+      if (!verifySignature(env.TALKIFY_WEBHOOK_SECRET, raw, sig)) return send(res, 401, { error: 'bad_signature' });
+      const result = mapTalkifyResult(body);
+      if (!result) return send(res, 200, { ok: true, ignored: true }); // QUEUED/RINGING etc.
+      const parsed = parseExternalId(body.externalId);
+      if (!parsed) return send(res, 400, { error: 'bad_external_id' });
+      const order = store.data.orders.find(o => String(o.id) === parsed.orderId);
+      if (!order) return send(res, 404, { error: 'order_not_found' });
+      // Attempt binding: a replayed/stale-attempt result must not confirm
+      // during a later retry.
+      if (parsed.attempt !== (order.attempts || 0)) return send(res, 200, { ok: true, stale: true });
+      const eventId = String(body.eventId || body.id || req.headers['x-talkify-delivery'] || req.headers['x-delivery-id'] ||
+        `talkify:${body.externalId}:${body.status || ''}:${body.dtmfPressed ?? ''}`);
+      if (store.data.processedEvents.includes(eventId)) return send(res, 200, { ok: true, duplicate: true });
+      const { changed, effects } = applyResult(order, result);
+      store.data.processedEvents.push(eventId); store.save();
+      if (changed) await runEffects(order, effects);
+      return send(res, 200, { ok: true, status: order.status });
+    }
 
     if (req.method === 'POST' && url.pathname === '/webhook/call-result') {
       if (!verifySignature(env.WEBHOOK_SECRET, raw, req.headers['x-signature'])) return send(res, 401, { error: 'bad_signature' });

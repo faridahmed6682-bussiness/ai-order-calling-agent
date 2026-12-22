@@ -14,3 +14,9 @@ services:
         sync: false
       - key: WEBHOOK_SECRET
         sync: false
+      - key: TALKIFY_API_KEY
+        sync: false
+      - key: TALKIFY_WEBHOOK_SECRET
+        sync: false
+      - key: SHOP_NAME
+        value: Munsi Store
